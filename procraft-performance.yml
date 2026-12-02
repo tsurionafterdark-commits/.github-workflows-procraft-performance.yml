@@ -1,0 +1,106 @@
+name: ProCraft Performance - APK de prueba
+on:
+  workflow_dispatch:
+    inputs:
+      graphics:
+        description: 'Motor grafico y modo de efectos'
+        type: choice
+        options:
+          - gles
+          - gles-lite
+          - vulkan-lite
+        default: gles
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GRAPHICS_MODE: ${{ inputs.graphics }}
+      CARGO_INCREMENTAL: '0'
+      NDK_VERSION: '29.0.14206865'
+    steps:
+      - name: Obtener ProCraft original v0.0.8-beta
+        uses: actions/checkout@v4
+        with:
+          repository: artcraft-android/procraft
+          ref: v0.0.8-beta
+          path: upstream
+          persist-credentials: false
+      - name: Aplicar cambios de diagnostico
+        working-directory: upstream
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          mode = os.environ['GRAPHICS_MODE']
+          if mode not in {'gles', 'gles-lite', 'vulkan-lite'}:
+              raise SystemExit('Modo desconocido')
+          def replace_once(path, old, new):
+              p = Path(path)
+              s = p.read_text(encoding='utf-8')
+              if s.count(old) != 1:
+                  raise SystemExit(f'No coincide el codigo esperado en {p}: {old!r}')
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+          gpu = 'crates/gpu/src/lib.rs'
+          backend = 'GL' if mode.startswith('gles') else 'VULKAN'
+          replace_once(gpu, 'android_backends(vulkan_gpus())',
+                       f'vec![wgpu::Backends::{backend}]')
+          if mode.endswith('-lite'):
+              replace_once(gpu, 'WEAK.load(Ordering::Relaxed) || weak_gpu(&info.name, info.device_type)',
+                           'cfg!(target_os = "android") || WEAK.load(Ordering::Relaxed) || weak_gpu(&info.name, info.device_type)')
+          # Keep the official application and its private data separate.
+          replace_once('android/app/build.gradle.kts',
+                       'applicationId = "io.github.artcraftandroid.procraft"',
+                       f'applicationId = "io.github.artcraftandroid.procraft.performance.{mode.replace("-", "_")}"')
+          replace_once('android/app/src/main/res/values/strings.xml',
+                       '<string name="app_name">ProCraft</string>',
+                       f'<string name="app_name">ProCraft Test {mode}</string>')
+          PY
+          git diff --check
+          git diff
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Instalar Rust y cargo-ndk
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          rustup default 1.99.0
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Instalar SDK y NDK de Android
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37' "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Compilar APK ARM64
+        working-directory: upstream/android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleRelease -Pprocraft.abis=arm64-v8a
+      - name: Verificar APK y preparar descarga
+        shell: bash
+        run: |
+          mkdir -p dist
+          apk="dist/ProCraft-0.0.8-test-${GRAPHICS_MODE}-arm64.apk"
+          cp upstream/android/app/build/outputs/apk/release/app-release.apk "$apk"
+          tools_dir="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)"
+          "${tools_dir}apksigner" verify --print-certs "$apk"
+          "${tools_dir}aapt" dump badging "$apk" > dist/APK-info.txt
+          grep -F "package: name='io.github.artcraftandroid.procraft.performance.${GRAPHICS_MODE//-/_}'" dist/APK-info.txt
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libprocraft_core.so'
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          git -C upstream diff > dist/cambios.patch
+      - name: Publicar archivo descargable de esta compilacion
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProCraft-${{ inputs.graphics }}-arm64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
